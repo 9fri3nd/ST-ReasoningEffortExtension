@@ -1,0 +1,12 @@
+{
+    "name": "cc-reasoning-endpoints",
+    "version": "1.0.0",
+    "private": true,
+    "type": "module",
+    "main": "index.js",
+    "description": "SillyTavern server plugin providing per-source reasoning body transforms, custom endpoint/auth routing and loopback relay for OpenAI, Claude, Gemini, Vertex AI, Mistral, DeepSeek, xAI, Z.AI and Moonshot.",
+    "license": "MIT",
+    "scripts": {
+        "test": "node --test tests/reasoning-transform.test.mjs tests/target-resolver.test.mjs tests/loopback-integration.test.mjs tests/frontend-presets.test.mjs tests/frontend-controller.test.mjs tests/protocol-unit.test.mjs tests/protocol-integration.test.mjs"
+    }
+}

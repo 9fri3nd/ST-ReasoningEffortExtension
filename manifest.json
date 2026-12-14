@@ -1,0 +1,18 @@
+{
+    "display_name": "CC Reasoning Endpoints",
+    "loading_order": 50,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "9fri3nd",
+    "version": "1.0.0",
+    "description": "Per-source reasoning effort controls, custom API endpoints/auth, and multi-protocol wire translation (OpenAI Chat/Responses, Anthropic Messages, Gemini/Vertex GenerateContent, Google Interactions, Mistral Conversations).",
+    "homePage": "https://github.com/9fri3nd/ST-ReasoningEffortExtension",
+    "hooks": {
+        "activate": "activate",
+        "enable": "activate",
+        "disable": "deactivate",
+        "delete": "deactivate"
+    }
+}
