@@ -653,3 +653,82 @@ test('property: disabled configs are identity for random bodies', () => {
         }
     }
 });
+
+test('Fix #5: auto-adapts gemini_thinking on google_interactions and openai_effort on openai_responses', () => {
+    // gemini_thinking (level mode) -> generation_config.thinking_level + thinking_summaries, no camelCase generationConfig
+    const levelCases = [
+        { effort: 'none', includeThoughts: false, expectedLevel: 'none', expectedSummaries: 'none' },
+        { effort: 'minimal', includeThoughts: true, expectedLevel: 'low', expectedSummaries: 'auto' },
+        { effort: 'low', includeThoughts: true, expectedLevel: 'low', expectedSummaries: 'auto' },
+        { effort: 'medium', includeThoughts: false, expectedLevel: 'medium', expectedSummaries: 'none' },
+        { effort: 'high', includeThoughts: true, expectedLevel: 'high', expectedSummaries: 'auto' },
+        { effort: 'xhigh', includeThoughts: true, expectedLevel: 'xhigh', expectedSummaries: 'auto' },
+        { effort: 'max', includeThoughts: true, expectedLevel: 'xhigh', expectedSummaries: 'auto' },
+    ];
+    for (const tc of levelCases) {
+        const res = transformRequestBody(
+            { input: 'hi', generation_config: { temperature: 0.3 } },
+            baseConfig({
+                schema: 'gemini_thinking',
+                geminiMode: 'level',
+                effort: tc.effort,
+                includeThoughts: tc.includeThoughts,
+                customBodyMergeText: '{"store":false}',
+                customBodyExcludeText: 'generation_config.temperature',
+            }),
+            { source: 'makersuite', wireProtocol: 'google_interactions' },
+        );
+        assert.equal(Object.hasOwn(res.body, 'generationConfig'), false, `must never emit camelCase generationConfig for ${tc.effort}`);
+        assert.equal(res.body.generation_config.thinking_level, tc.expectedLevel);
+        assert.equal(res.body.generation_config.thinking_summaries, tc.expectedSummaries);
+        assert.equal(res.body.store, false, 'customBodyMergeText must still run');
+        assert.equal(Object.hasOwn(res.body.generation_config, 'temperature'), false, 'customBodyExcludeText must still run');
+        assert.ok(res.warnings.some(w => w.includes('Auto-adapted') && w.includes('google_interactions')));
+    }
+
+    // gemini_thinking (budget mode) -> bucketed thinking_level + thinking_summaries
+    const budgetCases = [
+        [-1, 'none'],
+        [0, 'none'],
+        [512, 'low'],
+        [2048, 'medium'],
+        [8192, 'high'],
+        [32768, 'xhigh'],
+    ];
+    for (const [budget, expectedLevel] of budgetCases) {
+        const res = transformRequestBody(
+            { input: 'hi' },
+            baseConfig({ schema: 'gemini_thinking', geminiMode: 'budget', budgetTokens: budget, includeThoughts: true }),
+            { source: 'makersuite', wireProtocol: 'google_interactions' },
+        );
+        assert.equal(Object.hasOwn(res.body, 'generationConfig'), false);
+        assert.equal(res.body.generation_config.thinking_level, expectedLevel);
+        assert.equal(res.body.generation_config.thinking_summaries, 'auto');
+        assert.ok(res.warnings.some(w => w.includes('Auto-adapted')));
+    }
+
+    // openai_effort on openai_responses -> reasoning: { ...existing, effort }, never top-level reasoning_effort
+    const resp = transformRequestBody(
+        { input: 'hi', reasoning: { summary: 'concise' }, reasoning_effort: 'low', temperature: 0.4 },
+        baseConfig({
+            schema: 'openai_effort',
+            effort: 'high',
+            bypassNativeReasoning: false,
+            customBodyMergeText: '{"reasoning":{"summary":"detailed"}}',
+            customBodyExcludeText: 'temperature',
+        }),
+        { source: 'openai', wireProtocol: 'openai_responses' },
+    );
+    assert.equal(Object.hasOwn(resp.body, 'reasoning_effort'), false, 'must never emit top-level reasoning_effort on openai_responses');
+    assert.deepEqual(resp.body.reasoning, { effort: 'high', summary: 'detailed' });
+    assert.equal(Object.hasOwn(resp.body, 'temperature'), false);
+    assert.ok(resp.warnings.some(w => w.includes('Auto-adapted') && w.includes('openai_responses')));
+
+    // Preserve existing reasoning.summary when customBodyMergeText doesn't override it.
+    const respPreserve = transformRequestBody(
+        { input: 'hi', reasoning: { summary: 'auto' } },
+        baseConfig({ schema: 'openai_effort', effort: 'xhigh', bypassNativeReasoning: false }),
+        { source: 'openai', wireProtocol: 'openai_responses' },
+    );
+    assert.deepEqual(respPreserve.body.reasoning, { summary: 'auto', effort: 'xhigh' });
+});

@@ -413,6 +413,16 @@ function applySchema(body, cfg, source, warnings, applied, wireProtocol = '') {
         }
         case 'openai_effort': {
             const effort = resolveEffort(cfg, warnings);
+            if (wireProtocol === 'openai_responses') {
+                if (Object.hasOwn(body, 'reasoning_effort')) {
+                    delete body.reasoning_effort;
+                }
+                const existing = isPlainObject(body.reasoning) ? body.reasoning : {};
+                body.reasoning = { ...existing, effort };
+                applied.push('schema:openai_effort', 'adapted:openai_responses', `reasoning.effort=${effort}`);
+                warnings.push(`Auto-adapted schema "openai_effort" to Responses API "reasoning.effort=${effort}" (top-level reasoning_effort is invalid on openai_responses).`);
+                break;
+            }
             body.reasoning_effort = effort;
             applied.push('schema:openai_effort', `reasoning_effort=${effort}`);
             break;
@@ -510,6 +520,52 @@ function applySchema(body, cfg, source, warnings, applied, wireProtocol = '') {
             break;
         }
         case 'gemini_thinking': {
+            if (wireProtocol === 'google_interactions') {
+                if (isPlainObject(body.generationConfig) && Object.hasOwn(body.generationConfig, 'thinkingConfig')) {
+                    delete body.generationConfig.thinkingConfig;
+                }
+                const generationConfig = isPlainObject(body.generation_config) ? body.generation_config : {};
+                body.generation_config = generationConfig;
+                const mode = cfg.geminiMode === 'budget' ? 'budget' : 'level';
+                let level;
+                if (mode === 'budget') {
+                    let budget = Number(cfg.budgetTokens);
+                    if (!Number.isFinite(budget) || budget < -1) {
+                        warnings.push(`Invalid Gemini thinking budget "${String(cfg.budgetTokens)}"; using ${DEFAULT_BUDGET_TOKENS}.`);
+                        budget = DEFAULT_BUDGET_TOKENS;
+                    }
+                    budget = Math.floor(budget);
+                    if (budget <= 0) {
+                        level = 'none';
+                    } else if (budget < 2048) {
+                        level = 'low';
+                    } else if (budget < 8192) {
+                        level = 'medium';
+                    } else if (budget < 24576) {
+                        level = 'high';
+                    } else {
+                        level = 'xhigh';
+                    }
+                } else {
+                    level = String(resolveEffort(cfg, warnings)).toLowerCase();
+                    if (level === 'minimal') {
+                        level = 'low';
+                    } else if (level === 'max') {
+                        level = 'xhigh';
+                    }
+                }
+                const summaries = cfg.includeThoughts ? 'auto' : 'none';
+                generationConfig.thinking_level = level;
+                generationConfig.thinking_summaries = summaries;
+                applied.push(
+                    'schema:gemini_thinking',
+                    'adapted:google_interactions',
+                    `generation_config.thinking_level=${level}`,
+                    `generation_config.thinking_summaries=${summaries}`,
+                );
+                warnings.push(`Auto-adapted schema "gemini_thinking" to Google Interactions "generation_config.thinking_level=${level}" and "generation_config.thinking_summaries=${summaries}" (camelCase generationConfig.thinkingConfig is invalid on google_interactions).`);
+                break;
+            }
             const generationConfig = isPlainObject(body.generationConfig) ? body.generationConfig : {};
             body.generationConfig = generationConfig;
 

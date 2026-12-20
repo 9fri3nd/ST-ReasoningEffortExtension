@@ -23,6 +23,7 @@ const {
     rewriteTargetSuffix,
     collectKnownSecrets,
     redactSecrets,
+    fetchWithSafeRedirects,
     redactUrl,
     ZAI_COMMON_URL,
     ZAI_CODING_URL,
@@ -754,4 +755,148 @@ test('property: redaction never leaks known secrets or sensitive query params', 
     } finally {
         user.cleanup();
     }
+});
+
+test('Fix #3: custom endpoint with authMode vault falls back to proxy_password when vault secret is missing', async () => {
+    const emptyUser = createTempUser({});
+    try {
+        // Default auto placement (openai -> bearer)
+        const fallback = await resolveTarget({
+            sourceId: 'openai',
+            model: 'gpt-5',
+            endpoint: { enabled: true, baseUrl: 'https://proxy.example.com/v1', authMode: 'vault', authPlacement: 'auto' },
+            requestBody: { proxy_password: '  proxy-pw-secret-99  ' },
+            user: emptyUser,
+        });
+        assert.equal(fallback.auth.mode, 'vault');
+        assert.equal(fallback.auth.authType, 'proxy-fallback');
+        assert.equal(fallback.auth.placement, 'bearer');
+        assert.equal(fallback.auth.keyPresent, true);
+        assert.equal(fallback.headers.Authorization, 'Bearer proxy-pw-secret-99');
+        assert.ok(fallback.secretValues.includes('proxy-pw-secret-99'));
+        assert.ok(fallback.warnings.some(w => w.includes('Reverse Proxy password')));
+
+        // Explicit placement honored on fallback
+        const explicit = await resolveTarget({
+            sourceId: 'makersuite',
+            model: 'gemini-2.5-pro',
+            endpoint: { enabled: true, baseUrl: 'https://proxy.example.com', authMode: 'vault', authPlacement: 'custom-header', customHeaderName: 'X-Proxy-Key' },
+            requestBody: { proxy_password: 'pw-custom-hdr' },
+            user: emptyUser,
+        });
+        assert.equal(explicit.auth.placement, 'custom-header');
+        assert.equal(explicit.headers['X-Proxy-Key'], 'pw-custom-hdr');
+
+        // Still fails with MISSING_SECRET when proxy_password is empty/whitespace
+        await assert.rejects(
+            resolveTarget({
+                sourceId: 'openai',
+                model: 'gpt-5',
+                endpoint: { enabled: true, baseUrl: 'https://proxy.example.com/v1', authMode: 'vault' },
+                requestBody: { proxy_password: '   ' },
+                user: emptyUser,
+            }),
+            error => error instanceof TargetResolutionError && error.code === 'MISSING_SECRET',
+        );
+    } finally {
+        emptyUser.cleanup();
+    }
+
+    // Existing vault key takes precedence over proxy_password.
+    const populatedUser = createTempUser({ api_key_openai: 'real-vault-key' });
+    try {
+        const res = await resolveTarget({
+            sourceId: 'openai',
+            model: 'gpt-5',
+            endpoint: { enabled: true, baseUrl: 'https://proxy.example.com/v1', authMode: 'vault' },
+            requestBody: { proxy_password: 'proxy-pw-ignored' },
+            user: populatedUser,
+        });
+        assert.equal(res.auth.authType, 'vault');
+        assert.equal(res.headers.Authorization, 'Bearer real-vault-key');
+        assert.equal(res.warnings.length, 0);
+    } finally {
+        populatedUser.cleanup();
+    }
+});
+
+test('Fix #2: fetchWithSafeRedirects allows same-origin 308/303 and blocks cross-origin/scheme changes', async () => {
+    // Same-origin 308 preserves method, body, headers and redirect:'manual'.
+    const seen = [];
+    const resp308 = await fetchWithSafeRedirects(
+        async (url, opts) => {
+            seen.push({ url, opts });
+            if (seen.length === 1) {
+                return { status: 308, headers: { get: (k) => (k.toLowerCase() === 'location' ? '/v1/chat/' : null) } };
+            }
+            return { status: 200, headers: { get: () => null } };
+        },
+        'https://api.example.com/v1/chat',
+        { method: 'POST', headers: { Authorization: 'Bearer k' }, body: '{"a":1}' },
+        { allowCrossOriginRedirects: false },
+    );
+    assert.equal(resp308.status, 200);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].opts.redirect, 'manual');
+    assert.equal(seen[1].url, 'https://api.example.com/v1/chat/');
+    assert.equal(seen[1].opts.method, 'POST');
+    assert.equal(seen[1].opts.body, '{"a":1}');
+    assert.equal(seen[1].opts.headers.Authorization, 'Bearer k');
+
+    // Same-origin 303 switches to GET without body or Content-Type/Content-Length.
+    const seen303 = [];
+    await fetchWithSafeRedirects(
+        async (url, opts) => {
+            seen303.push({ url, opts });
+            if (seen303.length === 1) {
+                return { status: 303, headers: { get: (k) => (k.toLowerCase() === 'location' ? '/done' : null) } };
+            }
+            return { status: 200, headers: { get: () => null } };
+        },
+        'https://api.example.com/submit',
+        { method: 'POST', headers: { Authorization: 'Bearer k', 'Content-Type': 'application/json', 'Content-Length': '7' }, body: '{"a":1}' },
+        { allowCrossOriginRedirects: false },
+    );
+    assert.equal(seen303[1].opts.method, 'GET');
+    assert.equal(seen303[1].opts.body, undefined);
+    assert.equal(seen303[1].opts.headers['Content-Type'], undefined);
+    assert.equal(seen303[1].opts.headers['Content-Length'], undefined);
+    assert.equal(seen303[1].opts.headers.Authorization, 'Bearer k');
+
+    // Cross-origin host and http<->https scheme changes MUST be refused.
+    for (const loc of ['https://evil.example.com/steal', 'http://api.example.com/downgrade', '//evil.example.com/x', 'https://api.example.com:8443/port']) {
+        await assert.rejects(
+            fetchWithSafeRedirects(
+                async () => ({ status: 307, headers: { get: (k) => (k.toLowerCase() === 'location' ? loc : null) } }),
+                'https://api.example.com/v1/chat',
+                { method: 'POST', headers: { Authorization: 'Bearer k' } },
+                { allowCrossOriginRedirects: false },
+            ),
+            /Refusing cross-origin redirect with credentials/,
+        );
+    }
+
+    // maxRedirects enforced.
+    await assert.rejects(
+        fetchWithSafeRedirects(
+            async (url) => ({ status: 308, headers: { get: (k) => (k.toLowerCase() === 'location' ? `${url}/x` : null) } }),
+            'https://api.example.com/loop',
+            { method: 'GET' },
+            { allowCrossOriginRedirects: false, maxRedirects: 2 },
+        ),
+        /Too many same-origin redirects/,
+    );
+
+    // allowCrossOriginRedirects passes redirect:'follow'.
+    let followOpts = null;
+    await fetchWithSafeRedirects(
+        async (_url, opts) => {
+            followOpts = opts;
+            return { status: 200 };
+        },
+        'https://api.example.com/open',
+        { method: 'GET' },
+        { allowCrossOriginRedirects: true },
+    );
+    assert.equal(followOpts.redirect, 'follow');
 });

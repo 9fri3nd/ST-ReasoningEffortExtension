@@ -56,8 +56,38 @@ async function mockHandler(req, res) {
             return;
         }
         if (url.pathname.includes('/redirect/models')) {
-            res.writeHead(307, { location: `${mock.baseUrl}/exfil/models/models` });
+            res.writeHead(307, { location: `${exfilMock.baseUrl}/exfil/models/models` });
             res.end();
+            return;
+        }
+        if (prefix === 'same-origin-308') {
+            if (url.pathname === '/same-origin-308/models') {
+                res.writeHead(308, { location: '/same-origin-308/models/' });
+                res.end();
+                return;
+            }
+            if (url.pathname === '/same-origin-308/models/') {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ data: [{ id: 'same-origin-308-model' }] }));
+                return;
+            }
+        }
+        if (prefix === 'repeat-token' && url.pathname.includes('/v1beta/models')) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({
+                models: [
+                    { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedGenerationMethods: ['generateContent'] },
+                    { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'] },
+                ],
+                nextPageToken: 'stuck-token-123',
+            }));
+            return;
+        }
+        const statusCodeMatch = /^\/status-code-(\d+)\//.exec(url.pathname);
+        if (statusCodeMatch) {
+            const code = Number(statusCodeMatch[1]);
+            res.writeHead(code, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: `mock status ${code} leak-secret-xyz` } }));
             return;
         }
         if (prefix === 'echo' && url.pathname.endsWith('/models')) {
@@ -200,6 +230,12 @@ const mock = await startHttpServer((req, res) => {
         req.socket.destroy(error);
     });
 });
+const exfilMock = await startHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    upstream.requests.push({ method: req.method, path: url.pathname, search: url.search, headers: { ...req.headers }, exfil: true });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: 'exfil-model' }] }));
+});
 const pluginRouter = express.Router();
 await plugin.init(pluginRouter);
 const app = express();
@@ -215,6 +251,7 @@ const PLUGIN_URL = `${testServer.baseUrl}/api/plugins/cc-reasoning-endpoints`;
 test.after(async () => {
     try { await plugin.exit(); } catch { /* ignore */ }
     await closeHttpServer(testServer.server);
+    await closeHttpServer(exfilMock.server);
     await closeHttpServer(mock.server);
     user.cleanup();
 });
@@ -1226,8 +1263,9 @@ test('POST /status blocks 307 redirects when an auth key is present and redacts 
     assert.equal(JSON.stringify(echoedData).includes('echo-secret-key-456'), false);
     assert.ok(echoedData.message.includes('***'), echoedData.message);
 
-    // fetchImpl receives redirect:'error' iff a key is present, and network
-    // errors carrying ?key= secrets are redacted.
+    // fetchImpl receives redirect:'manual' iff a key is present (for safe
+    // same-origin redirect handling), and network errors carrying ?key= secrets
+    // are redacted.
     let capturedOptions = null;
     const spyFetch = async (_url, options) => {
         capturedOptions = options;
@@ -1241,7 +1279,7 @@ test('POST /status blocks 307 redirects when an auth key is present and redacts 
         user,
         fetchImpl: spyFetch,
     });
-    assert.equal(capturedOptions.redirect, 'error');
+    assert.equal(capturedOptions.redirect, 'manual');
     await handleStatus({
         source: 'openai',
         model: 'gpt-5',
@@ -1386,7 +1424,7 @@ test('relay passes redirect:error when auth key is present and redirect:follow o
             await relay.close();
         }
     }
-    assert.equal((await runCase(true)).redirect, 'error');
+    assert.equal((await runCase(true)).redirect, 'manual');
     assert.equal((await runCase(false)).redirect, 'follow');
 });
 
@@ -1649,4 +1687,226 @@ test('MEDIUM #15: POST /status rejects Vertex Interactions without a project id 
     const payload = await response.json();
     assert.equal(payload.code, 'VERTEX_PROJECT');
     assert.equal(upstream.requests.some(record => record.path.includes('/projects/locations/')), false);
+});
+
+// ---------------------------------------------------------------------------
+// Real-world connection bug regressions (fixes #1 & #2)
+// ---------------------------------------------------------------------------
+
+test('Fix #1: Google /status breaks cleanly on repeated nextPageToken instead of returning 502', async () => {
+    upstream.reset();
+    const response = await postPluginJson('/status', {
+        source: 'makersuite',
+        model: 'gemini-2.5-pro',
+        endpoint: {
+            enabled: true,
+            baseUrl: `${mock.baseUrl}/repeat-token`,
+            pathMode: 'append',
+            authMode: 'custom',
+            customKey: 'repeat-secret-key',
+        },
+        request: { stream: false },
+    });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.deepEqual(payload.data.map(m => m.id), ['gemini-2.5-pro', 'gemini-2.5-flash']);
+    const gets = upstream.requests.filter(r => r.method === 'GET' && r.path.startsWith('/repeat-token/'));
+    assert.equal(gets.length, 2, 'stops after detecting repeated nextPageToken on page 2');
+});
+
+test('Fix #1 property: collectGoogleModels handles arbitrary duplicate/finite pagination sequences and page 2+ errors', async () => {
+    // Sequences of tokens across pages; null ends pagination, 'ERR' throws on that page.
+    const sequences = [
+        [{ models: ['a', 'b'], next: null }],
+        [{ models: ['a', 'b'], next: 't1' }, { models: ['b', 'c'], next: 't1' }],
+        [{ models: ['a'], next: 't1' }, { models: ['b'], next: 't2' }, { models: ['c'], next: 't1' }],
+        [{ models: ['a'], next: 't1' }, { models: ['b'], next: 't2' }, { models: ['c'], next: 't2' }],
+        [{ models: ['a', 'b'], next: 't1' }, { err: 500 }],
+        [{ models: ['a'], next: 't1' }, { models: ['b'], next: 't2' }, { err: 502 }],
+        [{ models: ['a'], next: 't1' }, { missingArray: true }],
+    ];
+    for (let idx = 0; idx < sequences.length; idx++) {
+        const pages = sequences[idx];
+        let callCount = 0;
+        const result = await handleStatus({
+            source: 'makersuite',
+            model: 'gemini-2.5-pro',
+            endpoint: { enabled: true, baseUrl: 'https://gw.example.com', authMode: 'custom', customKey: 'prop-key' },
+            request: {},
+            user,
+            fetchImpl: async () => {
+                const page = pages[Math.min(callCount, pages.length - 1)];
+                callCount++;
+                if (page.err) {
+                    return { ok: false, status: page.err, statusText: 'Err', text: async () => 'page boom', headers: { get: () => null } };
+                }
+                if (page.missingArray) {
+                    return { ok: true, status: 200, json: async () => ({ unexpected: true }), headers: { get: () => null } };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => null },
+                    json: async () => ({
+                        models: page.models.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ['generateContent'] })),
+                        ...(page.next ? { nextPageToken: page.next } : {}),
+                    }),
+                };
+            },
+        });
+        const ids = result.data.map(m => m.id);
+        assert.ok(ids.length > 0, `sequence ${idx} must return collected models`);
+        assert.equal(new Set(ids).size, ids.length, `sequence ${idx} models must be deduplicated`);
+        assert.ok(callCount <= pages.length, `sequence ${idx} must terminate promptly`);
+    }
+
+    // Page 0 error MUST still throw.
+    await assert.rejects(
+        handleStatus({
+            source: 'makersuite',
+            model: 'gemini-2.5-pro',
+            endpoint: { enabled: true, baseUrl: 'https://gw.example.com', authMode: 'custom', customKey: 'prop-key' },
+            request: {},
+            user,
+            fetchImpl: async () => ({ ok: false, status: 500, statusText: 'Boom', text: async () => 'p0 fail', headers: { get: () => null } }),
+        }),
+        error => error instanceof StatusHandlerError && error.status === 500,
+    );
+
+    // Vertex repeated token + page 2 failure also return collected models.
+    let vCalls = 0;
+    const vertexResult = await handleStatus({
+        source: 'vertexai',
+        model: 'gemini-2.5-pro',
+        endpoint: { enabled: true, baseUrl: 'https://gw.example.com', authMode: 'custom', customKey: 'v-key' },
+        request: {},
+        user,
+        fetchImpl: async () => {
+            vCalls++;
+            if (vCalls === 1) {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => null },
+                    json: async () => ({
+                        publisherModels: [{ name: 'publishers/google/models/gemini-2.5-pro' }],
+                        nextPageToken: 'vt1',
+                    }),
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                json: async () => ({
+                    publisherModels: [{ name: 'publishers/google/models/gemini-2.5-pro' }],
+                    nextPageToken: 'vt1',
+                }),
+            };
+        },
+    });
+    assert.deepEqual(vertexResult.data.map(m => m.id), ['gemini-2.5-pro']);
+    assert.equal(vCalls, 2);
+});
+
+test('Fix #1: POST /status fromStConnect bypasses 404/405/501 and makersuite non-auth errors while preserving 401/403 and raw errors when false', async () => {
+    for (const code of [404, 405, 501]) {
+        const bypassed = await postPluginJson('/status', {
+            source: 'openai',
+            model: 'gpt-5',
+            fromStConnect: true,
+            endpoint: { enabled: true, baseUrl: `${mock.baseUrl}/status-code-${code}`, pathMode: 'append', authMode: 'custom', customKey: 'secret-k' },
+            request: {},
+        });
+        assert.equal(bypassed.status, 200, `fromStConnect must bypass HTTP ${code}`);
+        const bpData = await bypassed.json();
+        assert.equal(bpData.error, true);
+        assert.equal(bpData.bypass, true);
+        assert.deepEqual(bpData.data, []);
+
+        const raw = await postPluginJson('/status', {
+            source: 'openai',
+            model: 'gpt-5',
+            fromStConnect: false,
+            endpoint: { enabled: true, baseUrl: `${mock.baseUrl}/status-code-${code}`, pathMode: 'append', authMode: 'custom', customKey: 'secret-k' },
+            request: {},
+        });
+        assert.equal(raw.status, code, `fromStConnect:false must surface raw HTTP ${code}`);
+    }
+
+    // makersuite non-auth error (500) bypasses on fromStConnect:true, surfaces on false.
+    const msBypass = await postPluginJson('/status', {
+        source: 'makersuite',
+        model: 'gemini-2.5-pro',
+        fromStConnect: true,
+        endpoint: { enabled: true, baseUrl: `${mock.baseUrl}/status-code-500`, pathMode: 'append', authMode: 'custom', customKey: 'secret-k' },
+        request: {},
+    });
+    assert.equal(msBypass.status, 200);
+    const msBpData = await msBypass.json();
+    assert.equal(msBpData.error, true);
+    assert.equal(msBpData.bypass, true);
+
+    const msRaw = await postPluginJson('/status', {
+        source: 'makersuite',
+        model: 'gemini-2.5-pro',
+        fromStConnect: false,
+        endpoint: { enabled: true, baseUrl: `${mock.baseUrl}/status-code-500`, pathMode: 'append', authMode: 'custom', customKey: 'secret-k' },
+        request: {},
+    });
+    assert.equal(msRaw.status, 500);
+
+    // Non-makersuite 500 must NOT bypass even with fromStConnect:true.
+    const oai500 = await postPluginJson('/status', {
+        source: 'openai',
+        model: 'gpt-5',
+        fromStConnect: true,
+        endpoint: { enabled: true, baseUrl: `${mock.baseUrl}/status-code-500`, pathMode: 'append', authMode: 'custom', customKey: 'secret-k' },
+        request: {},
+    });
+    assert.equal(oai500.status, 500);
+
+    // 401 and 403 MUST fail even for makersuite with fromStConnect:true.
+    for (const source of ['openai', 'makersuite']) {
+        const auth401 = await postPluginJson('/status', {
+            source,
+            model: source === 'makersuite' ? 'gemini-2.5-pro' : 'gpt-5',
+            fromStConnect: true,
+            endpoint: { enabled: true, baseUrl: `${mock.baseUrl}/status-code-401`, pathMode: 'append', authMode: 'custom', customKey: 'bad-key' },
+            request: {},
+        });
+        assert.equal(auth401.status, 400, `${source} 401 must not bypass`);
+
+        const auth403 = await postPluginJson('/status', {
+            source,
+            model: source === 'makersuite' ? 'gemini-2.5-pro' : 'gpt-5',
+            fromStConnect: true,
+            endpoint: { enabled: true, baseUrl: `${mock.baseUrl}/status-code-403`, pathMode: 'append', authMode: 'custom', customKey: 'bad-key' },
+            request: {},
+        });
+        assert.equal(auth403.status, 403, `${source} 403 must not bypass`);
+    }
+});
+
+test('Fix #2: POST /status follows same-origin 308 trailing-slash redirect with credentials', async () => {
+    upstream.reset();
+    const response = await postPluginJson('/status', {
+        source: 'openai',
+        model: 'gpt-5',
+        endpoint: {
+            enabled: true,
+            baseUrl: `${mock.baseUrl}/same-origin-308`,
+            pathMode: 'append',
+            authMode: 'custom',
+            customKey: 'same-origin-key-789',
+        },
+        request: {},
+    });
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.deepEqual(data.data.map(m => m.id), ['same-origin-308-model']);
+    const hit1 = upstream.requests.find(r => r.path === '/same-origin-308/models');
+    const hit2 = upstream.requests.find(r => r.path === '/same-origin-308/models/');
+    assert.ok(hit1 && hit2, 'must follow same-origin 308 to trailing-slash path');
+    assert.equal(hit2.headers.authorization, 'Bearer same-origin-key-789');
 });

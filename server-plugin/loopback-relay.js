@@ -27,6 +27,7 @@ import {
     buildTargetUrl,
     rewriteTargetSuffix,
     resolveWireTarget,
+    fetchWithSafeRedirects,
     redactSecrets,
 } from './target-resolver.js';
 import { normalizeProtocolConfig, stDialectForSource, effectiveWireProtocol } from './protocols/index.js';
@@ -535,13 +536,13 @@ export class LoopbackRelay {
         };
 
         try {
-            const upstream = await this.fetchImpl(wireTarget.url, {
+            const allowCrossOriginRedirects = !(record.target.auth?.keyPresent || record.target.hasCustomHeaders);
+            const upstream = await fetchWithSafeRedirects(this.fetchImpl, wireTarget.url, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify(wireBody),
                 signal: controller.signal,
-                redirect: (record.target.auth?.keyPresent || record.target.hasCustomHeaders) ? 'error' : 'follow',
-            });
+            }, { allowCrossOriginRedirects });
 
             const contentType = String(upstream.headers.get('content-type') || '');
 
@@ -774,13 +775,13 @@ export class LoopbackRelay {
         res.on('close', onResClose);
 
         try {
-            const upstream = await this.fetchImpl(finalUrl, {
+            const allowCrossOriginRedirects = !(record.target.auth?.keyPresent || record.target.hasCustomHeaders);
+            const upstream = await fetchWithSafeRedirects(this.fetchImpl, finalUrl, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify(transformed.body),
                 signal: controller.signal,
-                redirect: (record.target.auth?.keyPresent || record.target.hasCustomHeaders) ? 'error' : 'follow',
-            });
+            }, { allowCrossOriginRedirects });
 
             res.statusCode = upstream.status;
             const contentType = upstream.headers.get('content-type');

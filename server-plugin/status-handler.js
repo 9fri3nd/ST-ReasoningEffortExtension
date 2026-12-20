@@ -16,6 +16,7 @@ import {
     isSupportedSource,
     redactSecrets,
     getOfficialBaseUrl,
+    fetchWithSafeRedirects,
     TargetResolutionError,
 } from './target-resolver.js';
 import {
@@ -68,11 +69,11 @@ function isPlainRecord(value) {
  * @param {string} url
  * @param {Record<string, string>} headers
  * @param {typeof fetch} fetchImpl
- * @param {{ redirect?: 'error' | 'follow' | 'manual', redact?: (text: string) => string }} [options]
+ * @param {{ allowCrossOriginRedirects?: boolean, redact?: (text: string) => string }} [options]
  * @returns {Promise<any>}
  */
 async function fetchJson(url, headers, fetchImpl, options = {}) {
-    const redirect = options.redirect === 'error' || options.redirect === 'manual' ? options.redirect : 'follow';
+    const allowCrossOriginRedirects = Boolean(options.allowCrossOriginRedirects);
     const redact = typeof options.redact === 'function' ? options.redact : (/** @type {string} */ text) => text;
     /** @type {AbortSignal | undefined} */
     let signal;
@@ -83,12 +84,11 @@ async function fetchJson(url, headers, fetchImpl, options = {}) {
     }
     let response;
     try {
-        response = await fetchImpl(url, {
+        response = await fetchWithSafeRedirects(fetchImpl, url, {
             method: 'GET',
             headers: { 'Accept': 'application/json', ...headers },
             signal,
-            redirect,
-        });
+        }, { allowCrossOriginRedirects });
     } catch (error) {
         const raw = error instanceof Error ? error.message : String(error);
         throw new StatusHandlerError(502, `Failed to reach models endpoint: ${redact(raw)}`);
@@ -197,10 +197,9 @@ function normalizeModelList(items) {
 async function fetchModelsForSource({ source, target, requestBody, fetchImpl, apiVersion, protocol = {}, redact = text => text }) {
     const cfg = normalizeProtocolConfig(protocol);
     const wireProtocol = effectiveWireProtocol(source, cfg);
-    /** @type {'error' | 'follow'} */
-    const redirect = (target.auth?.keyPresent || target.hasCustomHeaders) ? 'error' : 'follow';
-    /** @type {{ redirect: 'error' | 'follow', redact: (text: string) => string }} */
-    const fetchOptions = { redirect, redact };
+    const allowCrossOriginRedirects = !(target.auth?.keyPresent || target.hasCustomHeaders);
+    /** @type {{ allowCrossOriginRedirects: boolean, redact: (text: string) => string }} */
+    const fetchOptions = { allowCrossOriginRedirects, redact };
 
     /**
      * @param {Record<string, string>} headers
@@ -261,12 +260,21 @@ async function fetchModelsForSource({ source, target, requestBody, fetchImpl, ap
             const query = { pageSize: '1000' };
             if (pageToken) query.pageToken = pageToken;
             const url = buildModelsUrl(resolvedTarget, suffix, query);
-            const json = await fetchJson(url, headers, fetchImpl, fetchOptions);
+            let json;
+            try {
+                json = await fetchJson(url, headers, fetchImpl, fetchOptions);
+            } catch (error) {
+                if (page > 0 && collected.length > 0) {
+                    break;
+                }
+                throw error;
+            }
             if (mode === 'aistudio') {
                 const items = Array.isArray(json?.models)
                     ? json.models
                     : (Array.isArray(json?.data) ? json.data : null);
                 if (!items) {
+                    if (page > 0 && collected.length > 0) break;
                     throw new StatusHandlerError(502, 'Google AI Studio models response is missing a "models" array.');
                 }
                 for (const model of items) {
@@ -282,6 +290,7 @@ async function fetchModelsForSource({ source, target, requestBody, fetchImpl, ap
                     ? json.publisherModels
                     : (Array.isArray(json?.models) ? json.models : null);
                 if (!items) {
+                    if (page > 0 && collected.length > 0) break;
                     throw new StatusHandlerError(502, 'Vertex AI models response is missing a "publisherModels" array.');
                 }
                 for (const model of items) {
@@ -295,10 +304,8 @@ async function fetchModelsForSource({ source, target, requestBody, fetchImpl, ap
             }
             const next = json.nextPageToken;
             if (!next || typeof next !== 'string') break;
-            if (seenTokens.has(next)) {
-                throw new StatusHandlerError(502, mode === 'aistudio'
-                    ? 'Google AI Studio models pagination repeated a token.'
-                    : 'Vertex AI models pagination repeated a token.');
+            if (seenTokens.has(next) || next === pageToken) {
+                break;
             }
             seenTokens.add(next);
             pageToken = next;

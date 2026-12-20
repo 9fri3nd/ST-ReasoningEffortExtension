@@ -890,3 +890,116 @@ test('deactivate restores window.fetch, unsubscribes events and cleans up UI; re
     assert.equal(window.fetch, originalWindowFetch);
     assert.equal(state.uiDestroys, 2);
 });
+
+test('Fix #1 & #4: fromStConnect flag scoping and #api_button_openai capture-phase Connect bridge', async () => {
+    // Prepare minimal DOM event bus + toastr mock.
+    const captureListeners = new Set();
+    const origDocument = globalThis.document;
+    const origToastr = globalThis.toastr;
+    const toastrCalls = [];
+    globalThis.document = {
+        addEventListener(type, fn, capture) {
+            if (type === 'click' && capture === true) captureListeners.add(fn);
+        },
+        removeEventListener(type, fn, capture) {
+            if (type === 'click' && capture === true) captureListeners.delete(fn);
+        },
+        getElementById() { return null; },
+    };
+    globalThis.toastr = {
+        success(msg) { toastrCalls.push(['success', msg]); },
+        info(msg) { toastrCalls.push(['info', msg]); },
+        warning(msg) { toastrCalls.push(['warning', msg]); },
+        error(msg) { toastrCalls.push(['error', msg]); },
+    };
+
+    try {
+        await activate();
+        assert.equal(captureListeners.size, 1, 'activate registers capture-phase click listener');
+
+        const controller = window.ccReasoningEndpoints.controller;
+        state.context.chatCompletionSettings = {
+            chat_completion_source: 'openai',
+            openai_model: 'gpt-5',
+        };
+        controller.updateSourceConfig('openai', {
+            endpoint: { enabled: true, baseUrl: 'https://proxy.example.com/v1', authMode: 'custom', customKey: 'k-123' },
+        });
+
+        // ST's STATUS_PATH fetch interceptor sets fromStConnect: true
+        fetchCalls = [];
+        fetchResponder = async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+        await callFetch('/api/backends/chat-completions/status', { chat_completion_source: 'openai', model: 'gpt-5' });
+        assert.equal(fetchCalls[0].url, '/api/plugins/cc-reasoning-endpoints/status');
+        assert.equal(JSON.parse(fetchCalls[0].init.body).fromStConnect, true);
+
+        // Explicit testEndpointStatus (drawer Test Endpoint button) MUST NOT set fromStConnect
+        fetchCalls = [];
+        await controller.testEndpointStatus('openai');
+        assert.equal(JSON.parse(fetchCalls[0].init.body).fromStConnect, undefined);
+
+        const fireClick = (id) => {
+            let prevented = false;
+            let stopped = false;
+            const evt = {
+                target: { id, closest: (sel) => (sel === '#api_button_openai' && id === 'api_button_openai' ? evt.target : null) },
+                preventDefault() { prevented = true; },
+                stopImmediatePropagation() { stopped = true; },
+            };
+            for (const fn of [...captureListeners]) fn(evt);
+            return { prevented, stopped };
+        };
+
+        // 1. Custom auth success -> intercepts, fetches models, marks online, toastr.success
+        fetchCalls = [];
+        state.onlineStatusCalls = [];
+        toastrCalls.length = 0;
+        fetchResponder = async () => new Response(JSON.stringify({ data: [{ id: 'model-alpha' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+        const clickOk = fireClick('api_button_openai');
+        assert.equal(clickOk.prevented, true);
+        assert.equal(clickOk.stopped, true);
+        assert.equal(await waitFor(() => toastrCalls.length > 0), true);
+        assert.equal(toastrCalls[0][0], 'success');
+        assert.equal(state.onlineStatusCalls.includes('gpt-5'), true);
+
+        // 2. Upstream 404 (no /models route) -> sets "Status check bypassed"
+        state.onlineStatusCalls = [];
+        toastrCalls.length = 0;
+        fetchResponder = async () => new Response(JSON.stringify({ error: true, message: 'Not Found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+        const click404 = fireClick('api_button_openai');
+        assert.equal(click404.prevented, true);
+        assert.equal(await waitFor(() => toastrCalls.length > 0), true);
+        assert.equal(state.onlineStatusCalls.includes('Status check bypassed'), true);
+        assert.equal(toastrCalls[0][0], 'info');
+
+        // 3. authMode: 'none' also intercepts; 401 -> no_connection + toastr.error
+        controller.updateSourceConfig('openai', {
+            endpoint: { enabled: true, baseUrl: 'https://proxy.example.com/v1', authMode: 'none' },
+        });
+        state.onlineStatusCalls = [];
+        toastrCalls.length = 0;
+        fetchResponder = async () => new Response(JSON.stringify({ error: true, message: 'Unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } });
+        const click401 = fireClick('api_button_openai');
+        assert.equal(click401.prevented, true);
+        assert.equal(await waitFor(() => toastrCalls.length > 0), true);
+        assert.equal(state.onlineStatusCalls.includes('no_connection'), true);
+        assert.equal(toastrCalls[0][0], 'error');
+
+        // 4. Does NOT intercept vault auth mode or unrelated buttons
+        controller.updateSourceConfig('openai', {
+            endpoint: { enabled: true, baseUrl: 'https://proxy.example.com/v1', authMode: 'vault' },
+        });
+        assert.equal(fireClick('api_button_openai').prevented, false);
+        assert.equal(fireClick('some_other_button').prevented, false);
+
+        // 5. Clean removal on deactivate
+        deactivate();
+        assert.equal(captureListeners.size, 0, 'deactivate must remove capture-phase click listener');
+        controller.resetSourceConfig('openai');
+        state.context.chatCompletionSettings = {};
+    } finally {
+        deactivate();
+        globalThis.document = origDocument;
+        globalThis.toastr = origToastr;
+    }
+});

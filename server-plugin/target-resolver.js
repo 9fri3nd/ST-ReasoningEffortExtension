@@ -641,16 +641,53 @@ export async function resolveTargetAuth(options = {}) {
                 authHeaderName: authHeaderNameForPlacement(placement, ep.customHeaderName),
             };
         } else {
-            authResult = await resolveVaultAuth({
-                sourceId,
-                requestBody: reqBody,
-                user,
-                deps,
-                secretId: reqBody.secret_id,
-                endpoint: ep,
-                wireProtocol,
-                dryRun,
-            });
+            try {
+                authResult = await resolveVaultAuth({
+                    sourceId,
+                    requestBody: reqBody,
+                    user,
+                    deps,
+                    secretId: reqBody.secret_id,
+                    endpoint: ep,
+                    wireProtocol,
+                    dryRun,
+                });
+            } catch (error) {
+                const proxyPassword = typeof reqBody.proxy_password === 'string' ? reqBody.proxy_password.trim() : '';
+                if (
+                    error instanceof TargetResolutionError
+                    && error.code === 'MISSING_SECRET'
+                    && proxyPassword !== ''
+                ) {
+                    const placement = ep.authPlacement === 'auto'
+                        ? defaultPlacementForSource(sourceId, wireProtocol)
+                        : ep.authPlacement;
+                    /** @type {Record<string, string>} */
+                    const authHeaders = {};
+                    /** @type {Record<string, string>} */
+                    const authQuery = {};
+                    applyAuth({
+                        placement,
+                        key: proxyPassword,
+                        customHeaderName: ep.customHeaderName,
+                        headers: authHeaders,
+                        query: authQuery,
+                    });
+                    authResult = {
+                        headers: authHeaders,
+                        query: authQuery,
+                        placement,
+                        placementExplicit: ep.authPlacement !== 'auto',
+                        keyPresent: true,
+                        secretValues: [proxyPassword],
+                        authType: 'proxy-fallback',
+                        authHeaderName: authHeaderNameForPlacement(placement, ep.customHeaderName),
+                    };
+                    warnings.push('No vault key saved; fell back to SillyTavern Reverse Proxy password.');
+                } else {
+                    throw error;
+                }
+            }
         }
 
         const customHeaders = parseCustomHeaders(ep.customHeadersText);
@@ -1103,6 +1140,93 @@ function redactValue(value, secrets, keyName, sensitiveKeys = SENSITIVE_KEY_NAME
         return out;
     }
     return value;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Fetch wrapper that safely follows same-origin redirects even when
+ * credentials or custom headers are present, while blocking any cross-origin
+ * (or scheme-changing) redirect to prevent credential exfiltration / SSRF.
+ *
+ * @param {Function} fetchImpl
+ * @param {string} url
+ * @param {Record<string, any>} [options]
+ * @param {{ allowCrossOriginRedirects?: boolean, maxRedirects?: number }} [redirectOptions]
+ * @returns {Promise<any>}
+ */
+export async function fetchWithSafeRedirects(fetchImpl, url, options = {}, redirectOptions = {}) {
+    const allowCrossOriginRedirects = Boolean(redirectOptions.allowCrossOriginRedirects);
+    const rawMaxRedirects = redirectOptions.maxRedirects;
+    const maxRedirects = typeof rawMaxRedirects === 'number' && Number.isInteger(rawMaxRedirects) && rawMaxRedirects >= 0
+        ? rawMaxRedirects
+        : 3;
+
+    if (allowCrossOriginRedirects) {
+        return fetchImpl(url, { ...options, redirect: 'follow' });
+    }
+
+    let currentUrl = String(url);
+    /** @type {Record<string, any>} */
+    let currentOptions = { ...options, redirect: 'manual' };
+
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+        const response = await fetchImpl(currentUrl, currentOptions);
+        const status = Number(response?.status);
+        const location = typeof response?.headers?.get === 'function'
+            ? response.headers.get('location')
+            : '';
+
+        if (!REDIRECT_STATUSES.has(status) || !location) {
+            return response;
+        }
+
+        const currentParsed = new URL(currentUrl);
+        let nextParsed;
+        try {
+            nextParsed = new URL(location, currentUrl);
+        } catch {
+            throw new Error(`Invalid redirect location: ${location}`);
+        }
+
+        if (nextParsed.origin !== currentParsed.origin) {
+            throw new Error(`Refusing cross-origin redirect with credentials (${currentParsed.origin} -> ${nextParsed.origin})`);
+        }
+
+        if (hop === maxRedirects) {
+            throw new Error(`Too many same-origin redirects (exceeded ${maxRedirects})`);
+        }
+
+        try {
+            if (typeof response.body?.resume === 'function') {
+                response.body.resume();
+            } else if (typeof response.body?.cancel === 'function') {
+                void response.body.cancel();
+            }
+        } catch {
+            // ignored
+        }
+
+        currentUrl = nextParsed.toString();
+        if (status === 303) {
+            const nextHeaders = { ...(currentOptions.headers || {}) };
+            for (const key of Object.keys(nextHeaders)) {
+                const lower = key.toLowerCase();
+                if (lower === 'content-type' || lower === 'content-length') {
+                    delete nextHeaders[key];
+                }
+            }
+            currentOptions = {
+                ...currentOptions,
+                method: 'GET',
+                body: undefined,
+                headers: nextHeaders,
+                redirect: 'manual',
+            };
+        } else {
+            currentOptions = { ...currentOptions, redirect: 'manual' };
+        }
+    }
 }
 
 /**

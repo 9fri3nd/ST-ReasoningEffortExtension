@@ -479,6 +479,24 @@ export async function init(router) {
             });
             response.send({ data: result.data });
         } catch (error) {
+            const body = isPlainObject(request.body) ? request.body : {};
+            const source = body.source ?? body.chat_completion_source;
+            const fromStConnect = body.fromStConnect === true;
+            if (fromStConnect && error instanceof StatusHandlerError) {
+                const status = error.status;
+                const isAuthError = status === 401 || status === 403;
+                const isNoModelsRoute = status === 404 || status === 405 || status === 501;
+                const isMakersuiteFallback = source === 'makersuite' && !isAuthError;
+                if (isNoModelsRoute || isMakersuiteFallback) {
+                    response.status(200).send({
+                        error: true,
+                        bypass: true,
+                        data: [],
+                        message: redactSecrets(error.message, { user: request.user }),
+                    });
+                    return;
+                }
+            }
             sendRouteError(response, error, { user: request.user });
         }
     });

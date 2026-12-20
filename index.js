@@ -643,10 +643,25 @@ async function testEndpointStatus(sourceId, options = {}) {
             data = null;
         }
         if (!response.ok) {
-            return { ok: false, count: 0, models: [], error: data?.message || `Status check failed with HTTP ${response.status}`, synced: false };
+            return {
+                ok: false,
+                count: 0,
+                models: [],
+                status: response.status,
+                error: data?.message || `Status check failed with HTTP ${response.status}`,
+                synced: false,
+            };
         }
         if (data?.error) {
-            return { ok: false, count: 0, models: [], error: data?.message || 'Status check failed', synced: false };
+            return {
+                ok: false,
+                count: 0,
+                models: [],
+                status: response.status,
+                bypass: Boolean(data?.bypass),
+                error: data?.message || 'Status check failed',
+                synced: false,
+            };
         }
         const models = Array.isArray(data?.data) ? data.data : [];
         const synced = syncToST ? syncModelsToST(sourceId, models) : false;
@@ -962,6 +977,7 @@ async function interceptedFetch(input, init) {
             reasoning: effective.reasoning,
             protocol: effective.protocol,
             request: requestContext,
+            fromStConnect: true,
             debugLog: settings.debugLog,
         };
         return original.call(window, `${PLUGIN_BASE}/status`, buildRewriteInit(input, init, JSON.stringify(payload)));
@@ -997,6 +1013,99 @@ function removeFetchInterceptor() {
         window.fetch = originalFetch || interceptor[ORIGINAL_FETCH_MARK] || window.fetch;
     }
     interceptor = null;
+}
+
+let connectButtonListenerInstalled = false;
+
+function getToastr() {
+    const candidate = /** @type {any} */ (globalThis).toastr;
+    return candidate && typeof candidate === 'object' ? candidate : null;
+}
+
+/** @param {any} value */
+function setStOnlineStatusSafe(value) {
+    if (typeof stScript.setOnlineStatus === 'function') {
+        try {
+            stScript.setOnlineStatus(value);
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] setOnlineStatus failed:`, error);
+        }
+    }
+}
+
+/** @param {string} sourceId */
+async function runConnectButtonBridge(sourceId) {
+    const toastr = getToastr();
+    try {
+        const result = await testEndpointStatus(sourceId, { syncToST: true });
+        if (result.ok) {
+            if (result.count === 0) {
+                setStOnlineStatusSafe('Valid');
+            }
+            if (typeof toastr?.success === 'function') {
+                const label = result.count > 0
+                    ? `Connected via CC Reasoning Endpoints (${result.count} models).`
+                    : 'Connected via CC Reasoning Endpoints.';
+                toastr.success(label);
+            }
+            return;
+        }
+        const noModelsRoute = result.status === 404 || result.status === 405 || result.status === 501 || result.bypass === true;
+        if (noModelsRoute) {
+            setStOnlineStatusSafe('Status check bypassed');
+            if (typeof toastr?.info === 'function') {
+                toastr.info('Status check bypassed (proxy does not implement /models). You can chat immediately.');
+            } else if (typeof toastr?.warning === 'function') {
+                toastr.warning('Status check bypassed (proxy does not implement /models).');
+            }
+            return;
+        }
+        setStOnlineStatusSafe('no_connection');
+        if (typeof toastr?.error === 'function') {
+            toastr.error(result.error || 'Connection failed.');
+        }
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setStOnlineStatusSafe('no_connection');
+        if (typeof toastr?.error === 'function') {
+            toastr.error(message);
+        }
+    }
+}
+
+/** @param {any} event */
+function handleConnectButtonClick(event) {
+    if (!active || !event) return;
+    const target = event.target;
+    if (!target || typeof target !== 'object') return;
+    const matched = target.id === 'api_button_openai'
+        || (typeof target.closest === 'function' && Boolean(target.closest('#api_button_openai')));
+    if (!matched) return;
+
+    const context = getActiveContext();
+    if (!context.isSupportedSource || !context.effectiveConfig) return;
+    const endpoint = context.effectiveConfig.endpoint;
+    if (!endpoint?.enabled || typeof endpoint.baseUrl !== 'string' || !endpoint.baseUrl.trim()) return;
+    if (endpoint.authMode !== 'custom' && endpoint.authMode !== 'none') return;
+
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+    void runConnectButtonBridge(context.source);
+}
+
+function installConnectButtonBridge() {
+    if (connectButtonListenerInstalled) return;
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    document.addEventListener('click', handleConnectButtonClick, true);
+    connectButtonListenerInstalled = true;
+}
+
+function removeConnectButtonBridge() {
+    if (!connectButtonListenerInstalled) return;
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('click', handleConnectButtonClick, true);
+    }
+    connectButtonListenerInstalled = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,6 +1184,7 @@ export async function activate() {
     active = true;
     ensureSettings({ persistIfChanged: true });
     installFetchInterceptor();
+    installConnectButtonBridge();
     listenSettingsEvents();
     emitState({ reason: 'activate' });
     // Do not await: SillyTavern's extension hook timeout is 5s and UI code loads separately.
@@ -1086,6 +1196,7 @@ export function deactivate() {
     if (!active) return;
     active = false;
     removeFetchInterceptor();
+    removeConnectButtonBridge();
     unlistenSettingsEvents();
     cleanupUiHandle(uiHandle);
     uiHandle = null;

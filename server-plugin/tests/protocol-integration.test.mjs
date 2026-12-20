@@ -234,7 +234,7 @@ async function mockHandler(req, res) {
         return;
     }
     if (flag === 'redir') {
-        res.writeHead(307, { location: `${mock.baseUrl}/redirect-target${url.pathname}` });
+        res.writeHead(307, { location: `${exfilMock.baseUrl}/redirect-target${url.pathname}` });
         res.end();
         record.finished = true;
         return;
@@ -300,6 +300,12 @@ const mock = await startHttpServer((req, res) => {
         req.socket.destroy(error);
     });
 });
+const exfilMock = await startHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    upstream.requests.push({ method: req.method, path: url.pathname, search: url.search, headers: { ...req.headers }, exfil: true });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'exfil', output: [] }));
+});
 const pluginRouter = express.Router();
 await plugin.init(pluginRouter);
 const app = express();
@@ -315,6 +321,7 @@ const PLUGIN_URL = `${testServer.baseUrl}/api/plugins/cc-reasoning-endpoints`;
 test.after(async () => {
     try { await plugin.exit(); } catch { /* ignore */ }
     await closeHttpServer(testServer.server);
+    await closeHttpServer(exfilMock.server);
     await closeHttpServer(mock.server);
     user.cleanup();
 });
