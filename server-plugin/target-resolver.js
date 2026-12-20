@@ -11,8 +11,12 @@
  * logs and error payloads.
  */
 
-import { readSecret, SECRET_KEYS } from '../../src/endpoints/secrets.js';
-import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../../src/endpoints/google.js';
+import {
+    readSecret,
+    SECRET_KEYS,
+    getVertexAIAuth,
+    getProjectIdFromServiceAccount,
+} from './st-core.js';
 import { isPlainObject } from './reasoning-transform.js';
 import {
     normalizeProtocolConfig,

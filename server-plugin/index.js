@@ -19,7 +19,7 @@ import express from 'express';
 import { LoopbackRelay } from './loopback-relay.js';
 import { handleStatus, StatusHandlerError } from './status-handler.js';
 import { transformRequestBody, normalizeReasoningConfig, isPlainObject } from './reasoning-transform.js';
-import { getConfigValue } from '../../src/util.js';
+import { getConfigValue, importStModule } from './st-core.js';
 import {
     SUPPORTED_SOURCE_IDS,
     isSupportedSource,
@@ -321,7 +321,7 @@ export async function buildPreview({ source, model = '', reasoning = {}, endpoin
 async function getNativeApp() {
     if (nativeApp) return nativeApp;
     if (!nativeAppPromise) {
-        nativeAppPromise = import('../../src/endpoints/backends/chat-completions.js')
+        nativeAppPromise = importStModule('src/endpoints/backends/chat-completions.js')
             .then(({ router }) => {
                 const app = express();
                 app.use(router);

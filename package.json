@@ -1,0 +1,7 @@
+{
+    "name": "st-reasoning-effort-extension",
+    "version": "1.0.0",
+    "description": "SillyTavern server plugin and UI extension for reasoning effort controls, custom API endpoints, and multi-protocol wire translation.",
+    "main": "server-plugin/index.js",
+    "type": "module"
+}

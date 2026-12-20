@@ -14,9 +14,21 @@ OpenAI, Anthropic Claude, Google AI Studio, Google Vertex AI, Mistral AI, DeepSe
 
 ## Installation
 
-### Option 1: Install script (recommended)
+### Option 1: SillyTavern Extensions UI + Direct Plugin Clone (easiest on Android/Termux & Desktop)
 
-Clone this repository and run the installer pointing at your SillyTavern directory:
+1. **UI Extension:** In SillyTavern, open **Extensions → Install Extension** and paste:
+   ```text
+   https://github.com/9fri3nd/ST-ReasoningEffortExtension
+   ```
+2. **Server Plugin:** In your terminal inside your `SillyTavern` directory, clone the repo directly into `plugins/`:
+   ```bash
+   git clone https://github.com/9fri3nd/ST-ReasoningEffortExtension.git plugins/ST-ReasoningEffortExtension
+   ```
+3. **Enable Server Plugins:** Set `enableServerPlugins: true` in `SillyTavern/config.yaml` and restart SillyTavern.
+
+### Option 2: Install script
+
+Clone this repository anywhere and run the installer pointing at your SillyTavern directory:
 
 ```bash
 git clone https://github.com/9fri3nd/ST-ReasoningEffortExtension.git
@@ -24,13 +36,7 @@ cd ST-ReasoningEffortExtension
 node install.mjs "/path/to/SillyTavern"
 ```
 
-The script copies the UI extension to `public/scripts/extensions/third-party/cc-reasoning-endpoints/`, copies the server plugin to `plugins/cc-reasoning-endpoints/`, and enables `enableServerPlugins: true` in `config.yaml`.
-
-### Option 2: Manual installation
-
-1. **UI Extension:** Install via SillyTavern's **Extensions → Install Extension** using `https://github.com/9fri3nd/ST-ReasoningEffortExtension`, or copy the root files (`manifest.json`, `index.js`, `presets.js`, `ui.js`, `style.css`) into `SillyTavern/public/scripts/extensions/third-party/cc-reasoning-endpoints/`.
-2. **Server Plugin:** Copy the `server-plugin/` folder to `SillyTavern/plugins/cc-reasoning-endpoints/`.
-3. **Enable Server Plugins:** Set `enableServerPlugins: true` in `SillyTavern/config.yaml` and restart SillyTavern.
+Pass `--plugin-only` if you already installed the UI extension through SillyTavern's Extensions UI. The script enables `enableServerPlugins: true` in `config.yaml` automatically.
 
 ## Running Tests
 

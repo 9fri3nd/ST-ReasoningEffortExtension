@@ -26,7 +26,7 @@ import {
     isValidApiVersionSegment,
     isValidVertexSegment,
 } from './protocols/index.js';
-import { getConfigValue } from '../../src/util.js';
+import { getConfigValue } from './st-core.js';
 
 export class StatusHandlerError extends Error {
     /**
